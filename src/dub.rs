@@ -1490,7 +1490,9 @@ impl App {
                     let open = d.scene.as_ref() == Some(&l.scene);
                     if open && bg.len() == d.orig.len() { d.clean = Some(bg); }
                     // automatic moments that nobody touched or recorded on: cut again on the voices
-                    let auto = |cur: &[Line]| l.before.as_deref() == Some(cur) && !found.is_empty();
+                    // (never for improvisation: its equal parts are not about where the voices are)
+                    let improv = if open { d.improv } else { is_improv(&l.scene) };
+                    let auto = |cur: &[Line]| l.before.as_deref() == Some(cur) && !found.is_empty() && !improv;
                     if open && !d.cut_mode && auto(&d.lines) && !d.any_takes() {
                         let n = found.len();
                         d.lines = found; d.sel = None; d.cur = 0; d.refc = None; d.save();

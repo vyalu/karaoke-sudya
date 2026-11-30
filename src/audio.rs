@@ -666,8 +666,9 @@ fn analysis(
     latency: f32,
 ) -> Outcome {
     let mut ring = Rings::default();
-    // the voice comes back `latency` after the music it answers: the music in the recording waits for it
-    ring.rec_loop.extend(std::iter::repeat_n(0.0, (latency.clamp(0.0, 1.0) * out_sr as f32) as usize));
+    // the voice comes back `latency` after the music it answers: the recording starts the voice that
+    // much later, so each sung note lands on the music it was sung to
+    let mut voice_skip = (latency.clamp(0.0, 1.0) * out_sr as f32) as usize;
     let cal_secs = if speakers { 4.0 } else { 1.5 };
     let hop = (in_sr as usize / 47).max(256); // ~21 ms
     let edges = dsp::band_edges_hz();
@@ -710,6 +711,9 @@ fn analysis(
 
     let mut tick_rec = |r: &mut Rings, flush: bool, writer: &mut Option<hound::WavWriter<std::io::BufWriter<std::fs::File>>>| {
         let Some(w) = writer.as_mut() else { r.rec_voice.clear(); r.rec_loop.clear(); return; };
+        let k = voice_skip.min(r.rec_voice.len());
+        r.rec_voice.drain(..k);
+        voice_skip -= k;
         let loop_stale = r.last_loop.map(|t| t.elapsed() > Duration::from_millis(120)).unwrap_or(true);
         let mut n = r.rec_voice.len().min(r.rec_loop.len());
         if (loop_stale || flush) && r.rec_voice.len() > n { n = r.rec_voice.len(); }
@@ -1083,6 +1087,39 @@ mod tests {
 
 #[cfg(test)]
 mod window_tests {
+    /// With a measured delay, a note sung `latency` after a beat lands on that beat in the recording.
+    #[test]
+    fn recording_lines_the_voice_up_with_the_music() {
+        use super::{put, Params, Status};
+        use std::sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex};
+        use std::time::Duration;
+        let sr = 48000u32;
+        let (mut mtx, _otx, mut ltx, lanes) = super::lanes(sr);
+        let params = Arc::new(Params::default());
+        let status = Arc::new(Mutex::new(Status::default()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let rec = Arc::new(AtomicBool::new(true));
+        let dir = std::env::temp_dir().join(format!("kt_lat_{}", std::process::id()));
+        let w = { let (p, s, st, rc, d) = (params.clone(), status.clone(), stop.clone(), rec.clone(), dir.clone());
+            std::thread::spawn(move || super::analysis(lanes, p, s, st, rc, sr, sr, false, true, false, d, 0.25)) };
+        // music: a click at 1.0 s; voice: the answer 0.25 s later
+        let n = sr as usize * 2;
+        for i in 0..n {
+            put(&mut ltx.rec_loop, if i == sr as usize { 0.5 } else { 0.0 });
+            put(&mut mtx.rec_voice, if i == sr as usize * 5 / 4 { 0.5 } else { 0.0 });
+            if i % 480 == 0 { ltx.touch(); std::thread::sleep(Duration::from_micros(300)); }
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        stop.store(true, Ordering::Relaxed);
+        let out = w.join().unwrap();
+        let path = out.recording.expect("a recording");
+        let x: Vec<i16> = hound::WavReader::open(&path).unwrap().into_samples::<i16>().flatten().collect();
+        let _ = std::fs::remove_dir_all(&dir);
+        let peaks: Vec<usize> = x.iter().enumerate().filter(|(_, v)| v.abs() > 8000).map(|(i, _)| i).collect();
+        // one peak, both together (0.5·0.8 music + 0.5 voice), at 1.0 s
+        assert_eq!(peaks, vec![sr as usize], "{peaks:?}");
+    }
+
     #[test]
     fn measures_the_delay_of_the_answers() {
         let sr = 48000u32;
