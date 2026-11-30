@@ -18,6 +18,7 @@ mod wave;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod search;
 mod sfx;
+mod songs;
 mod theme;
 mod ui_kit;
 
@@ -61,6 +62,11 @@ extern "system" {
 }
 
 /// Open a URL, file or folder with its default app (browser, player, Explorer).
+#[cfg(windows)]
+fn pick_songs() -> Vec<PathBuf> { rfd::FileDialog::new().set_title("Караоке-файлы").add_filter("Видео и музыка", &songs::EXT).pick_files().unwrap_or_default() }
+#[cfg(not(windows))]
+fn pick_songs() -> Vec<PathBuf> { vec![] }
+
 fn open(target: impl AsRef<std::ffi::OsStr>) {
     #[cfg(windows)]
     {
@@ -102,6 +108,8 @@ fn data_dir() -> PathBuf { let d = if portable() { app_dir().join("Данные"
 fn data_file() -> PathBuf { data_dir().join("settings.txt") }
 /// «Озвучка», «Пародист» — visible folders next to the program.
 fn user_dir(name: &str) -> PathBuf { let d = app_dir().join(name); let _ = std::fs::create_dir_all(&d); d }
+/// «Мои песни»: the user's own karaoke files.
+fn songs_dir() -> PathBuf { user_dir("Песни") }
 
 /// Move a file or a folder; across drives — copy, then remove.
 fn move_any(from: &std::path::Path, to: &std::path::Path) -> bool {
@@ -310,6 +318,42 @@ fn load_highlights() -> HashMap<String, f32> {
 #[cfg_attr(not(windows), allow(dead_code))]
 const YT_JS: &str = r#"
 (function(){
+  // a song from «Мои песни» (…#sing): plays with sound, reports progress, our fullscreen
+  if (location.protocol === 'file:' && location.hash === '#sing') {
+    function post(m){ try { window.ipc.postMessage(m); } catch(e){} }
+    function med(){ return document.querySelector('video,audio'); }
+    var started = false;
+    function prep(){
+      var v = med(); if (!v) return;
+      v.muted = false; v.loop = false; v.controls = true;
+      try { v.setAttribute('controlsList', 'nofullscreen nodownload noplaybackrate'); v.disablePictureInPicture = true; } catch(e){}
+      document.documentElement.style.background = '#000';
+      if (document.body) { document.body.style.margin = '0'; document.body.style.background = '#000'; }
+      v.style.cssText = 'position:fixed;left:0;top:0;width:100vw;height:100vh;object-fit:contain;background:#000';
+      if (!started) { started = true; var pr = v.play(); if (pr && pr.catch) pr.catch(function(){}); }
+      // music without a picture: the song's name on the black screen
+      if (v.readyState >= 1 && !v.videoWidth && !document.getElementById('kj-name') && document.body) {
+        var n = document.createElement('div'); n.id = 'kj-name';
+        var f = decodeURIComponent(location.pathname.split('/').pop() || '').replace(/\.[^.]+$/, '').replace(/_/g, ' ');
+        n.textContent = '\u266A  ' + f;
+        n.style.cssText = 'position:fixed;left:0;right:0;top:40%;text-align:center;color:#fff;font:600 32px Segoe UI,sans-serif;opacity:.85;pointer-events:none;z-index:2';
+        document.body.appendChild(n);
+      }
+    }
+    setInterval(function(){
+      prep(); var v = med();
+      if (v && v.duration && isFinite(v.duration)) post('t:' + v.currentTime + ':' + v.duration + ':0');
+    }, 500);
+    document.addEventListener('DOMContentLoaded', prep);
+    // «Спеть ещё раз»: the same address would not reload the page
+    window.kjAgain = function(){ var v = med(); if (v) { v.currentTime = 0; v.play(); } };
+    document.addEventListener('dblclick', function(e){ e.preventDefault(); e.stopPropagation(); post('fs'); }, true);
+    document.addEventListener('keydown', function(e){
+      if (e.key === 'f' || e.key === 'F' || e.key === 'а' || e.key === 'А') { e.preventDefault(); post('fs'); }
+      if (e.key === 'Escape') post('fsx');
+    }, true);
+    return;
+  }
   // a local clip for «Озвучка»: plain video, always silent (sound is played by the app); kj(t, play) seeks/plays, kj(-1,false) pauses
   if (location.protocol === 'file:') {
     function vid(){ return document.querySelector('video'); }
@@ -366,7 +410,7 @@ const YT_JS: &str = r#"
   }, true);
   document.addEventListener('keydown', function(e){
     var t = e.target && e.target.tagName;
-    if (t === 'INPUT()' || t === 'TEXTAREA') return;
+    if (t === 'INPUT' || t === 'TEXTAREA') return;
     if (e.key === 'f' || e.key === 'F' || e.key === 'а' || e.key === 'А') { e.preventDefault(); e.stopPropagation(); e.stopImmediatePropagation(); post('fs'); }
     if (e.key === 'Escape') post('fsx');
   }, true);
@@ -417,6 +461,10 @@ impl VideoView {
     fn load(&self, url: &str) { let _ = self.wv.load_url(url); }
     #[cfg(not(windows))]
     fn load(&self, _url: &str) {}
+    #[cfg(windows)]
+    fn js(&self, js: &str) { let _ = self.wv.evaluate_script(js); }
+    #[cfg(not(windows))]
+    fn js(&self, _js: &str) {}
     #[cfg(windows)]
     fn place(&mut self, r: Option<Rect>, ppp: f32, show: bool) {
         let show = show && r.is_some();
@@ -581,13 +629,13 @@ fn show_in_folder(p: &std::path::Path) {
 
 /* ---------- app state ---------- */
 
-enum SearchMsg { Results(u64, Result<Vec<search::Video>, String>), Thumb(String, egui::ColorImage) }
+enum SearchMsg { Results(u64, Result<Vec<search::Video>, String>), Thumb(String, egui::ColorImage), Songs(Vec<PathBuf>, Vec<String>) }
 
 struct ResultView { score: u32, recording: Option<PathBuf>, new_best: bool, shown: Instant, title: Option<String>, artist: String,
     best: Option<f32>, new_achs: Vec<&'static str> }
 
 #[derive(Clone)]
-struct Song { id: String, title: String, channel: String }
+struct Song { id: String, title: String, channel: String, /** a song from «Мои песни» */ file: Option<PathBuf> }
 
 #[derive(PartialEq, Clone, Copy)]
 enum Screen { Home, Session, Result, Recordings, Profile, Game, Dub, Apozh }
@@ -611,6 +659,10 @@ struct App {
     thumbs: HashMap<String, egui::TextureHandle>,
     tx: mpsc::Sender<SearchMsg>,
     rx: mpsc::Receiver<SearchMsg>,
+    // «Мои песни»
+    songs: Vec<PathBuf>,
+    songs_scan: Instant,
+    songs_busy: usize,
     // session
     in_session: bool,
     song: Option<Song>,
@@ -681,7 +733,7 @@ impl App {
         let mut app = Self {
             params, settings, engine: None, result: None, toast: None, note: None, show_settings: false, devices: audio::list_devices(),
             query: String::new(), searching: false, search_gen: 0, last_query: String::new(), results: vec![], search_err: None,
-            thumbs: HashMap::new(), tx, rx,
+            thumbs: HashMap::new(), tx, rx, songs: songs::list(&songs_dir()), songs_scan: Instant::now(), songs_busy: 0,
             in_session: false, song: None, video: None, video_hidden: false, video_rect: None,
             video_shared: Arc::new(Mutex::new(VideoShared::default())), pending_video: None, close_video: false, fullscreen: false,
             voice_hist: VecDeque::new(), last_bar: Instant::now(),
@@ -703,6 +755,7 @@ impl App {
                 HistoryItem { score: 77, title: "Хочешь? · Слава".into(), when: "2026-11-13 21:25:00".into() },
             ];
             app.mic_heard = Some(Instant::now());
+            app.songs = ["Кино — Звезда по имени Солнце.mp4", "Ария — Беспечный ангел.mp4", "Песня для Бориса.mp3"].iter().map(|n| songs_dir().join(n)).collect();
             match which.as_str() {
                 "games" => app.show_games = true,
                 "sound" => app.show_settings = true,
@@ -868,24 +921,45 @@ impl App {
         });
     }
 
-    fn play_song(&mut self, v: &search::Video) {
+    fn play_song(&mut self, v: &search::Video) { self.play(Song { id: v.id.clone(), title: v.title.clone(), channel: v.channel.clone(), file: None }); }
+
+    fn play(&mut self, song: Song) {
         self.cancel();
         self.result = None;
-        self.song = Some(Song { id: v.id.clone(), title: v.title.clone(), channel: v.channel.clone() });
-        self.pending_video = Some(v.id.clone());
+        self.pending_video = Some(song.id.clone());
+        self.song = Some(song);
         self.video_hidden = false;
         if let Ok(mut s) = self.video_shared.lock() { s.cur = 0.0; s.dur = 0.0; }
         self.default_out = audio::default_output_name();
         self.start(true);
         self.in_session = true;
+    }
 
+    /// Karaoke from a file in «Мои песни»: the same session as with a YouTube clip.
+    fn play_file(&mut self, p: &std::path::Path) {
+        self.play(Song { id: songs::url(p), title: songs::title(p), channel: String::new(), file: Some(p.to_path_buf()) });
+    }
+
+    /// Copy files into «Песни» (in the background: big films take a while, MKV is converted).
+    fn add_songs(&mut self, ctx: &egui::Context, paths: Vec<PathBuf>) {
+        if paths.is_empty() { return; }
+        self.songs_busy += 1;
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        std::thread::spawn(move || {
+            let (ok, bad) = songs::add(&songs_dir(), &paths);
+            let _ = tx.send(SearchMsg::Songs(ok, bad));
+            ctx.request_repaint();
+        });
     }
 
     fn sing_again(&mut self) {
         self.result = None;
         match self.song.clone() {
             Some(s) => {
-                self.pending_video = Some(s.id.clone());
+                match (&s.file, &self.video) {
+                    (Some(_), Some(v)) => v.js("window.kjAgain && kjAgain();"),
+                    _ => self.pending_video = Some(s.id.clone()),
+                }
                 self.video_hidden = false;
                 if let Ok(mut sh) = self.video_shared.lock() { sh.cur = 0.0; sh.dur = 0.0; }
                 self.start(true);
@@ -1028,6 +1102,8 @@ impl App {
         }
 
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            self.my_songs(ui, ctx);
+            ui.add_space(18.0);
             kit::section_label(ui, "ПОПУЛЯРНОЕ");
             ui.add_space(6.0);
             let mut pick = None;
@@ -1079,8 +1155,58 @@ impl App {
                     resp.on_hover_text("Найти эту песню ещё раз");
                 }
             });
-            if let Some(t) = again { self.do_search(ctx, t); }
+            if let Some(t) = again {
+                // a song from «Мои песни» plays again from the file; others are searched
+                let own = self.songs.iter().find(|p| { let n = songs::title(p); t == n || t.starts_with(&format!("{n} · ")) }).cloned();
+                match own { Some(p) => self.play_file(&p), None => self.do_search(ctx, t) }
+            }
         });
+    }
+
+    /// «МОИ ПЕСНИ» in the sidebar: the user's own files, sung without YouTube.
+    fn my_songs(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        let mut add = false;
+        ui.horizontal(|ui| {
+            kit::section_label(ui, "МОИ ПЕСНИ");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if kit::link(ui, "Папка").on_hover_text("Открыть папку «Песни» — файлы, положенные туда, тоже появятся здесь").clicked() { open(songs_dir()); }
+                ui.add_space(10.0);
+                if kit::link(ui, "+ Добавить").clicked() { add = true; }
+            });
+        });
+        ui.add_space(6.0);
+        if self.songs_busy > 0 {
+            ui.horizontal(|ui| {
+                ui.add(egui::Spinner::new().size(16.0).color(ACCENT()));
+                ui.label(RichText::new("Добавляю…").font(body(14.0)).color(MUTED()));
+            });
+            ui.add_space(4.0);
+        }
+        if self.songs.is_empty() && self.songs_busy == 0 {
+            kit::text(ui, "Перетащите сюда караоке-файлы — mp4, mkv или mp3. Петь можно и без YouTube.", body(14.0), MUTED(), ui.available_width());
+        }
+        let mut pick = None;
+        for p in &self.songs {
+            let (song, artist) = split_title(&songs::title(p), "");
+            let (rect, resp) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 52.0), egui::Sense::click());
+            let pa = ui.painter();
+            if resp.hovered() { pa.rect_filled(rect, CornerRadius::same(12), SURFACE_2()); ctx.set_cursor_icon(egui::CursorIcon::PointingHand); }
+            let chip = Rect::from_center_size(Pos2::new(rect.left() + 26.0, rect.center().y), Vec2::splat(36.0));
+            pa.rect_filled(chip, CornerRadius::same(10), ACCENT_SOFT());
+            if songs::is_audio(p) { kit::icon(pa, Icon::Speaker, chip.center(), 16.0, ACCENT_TEXT()); }
+            else { kit::icon(pa, Icon::Play, chip.center() + Vec2::new(1.0, 0.0), 14.0, ACCENT_TEXT()); }
+            let w = rect.width() - 64.0;
+            let x = rect.left() + 56.0;
+            let g1 = kit::galley(ui, &song, semibold(15.0), TEXT(), w, 1);
+            let h1 = g1.size().y;
+            let g2 = (!artist.is_empty()).then(|| kit::galley(ui, &artist, body(13.0), MUTED(), w, 1));
+            let top = rect.center().y - (h1 + g2.as_ref().map(|g| g.size().y).unwrap_or(0.0)) / 2.0;
+            ui.painter().galley(Pos2::new(x, top), g1, TEXT());
+            if let Some(g2) = g2 { ui.painter().galley(Pos2::new(x, top + h1), g2, MUTED()); }
+            if resp.clicked() { pick = Some(p.clone()); }
+        }
+        if let Some(p) = pick { self.play_file(&p); }
+        if add { let f = pick_songs(); self.add_songs(ctx, f); }
     }
 
     /// Search result row in the sidebar. Returns true when clicked.
@@ -1164,7 +1290,7 @@ impl App {
                     ui.label(RichText::new("Выберите песню —").font(display(48.0)).color(TEXT()));
                     ui.label(RichText::new("судья уже слушает").font(display(48.0)).color(ACCENT()));
                     ui.add_space(16.0);
-                    kit::text(ui, "Найдите караоке слева — клип откроется здесь, а оценка начнётся сама, как только заиграет музыка.", body(18.0), TEXT_2(), (w - bw - 16.0).min(560.0));
+                    kit::text(ui, "Найдите караоке слева или добавьте свои файлы — клип откроется здесь, а оценка начнётся сама, как только заиграет музыка.", body(18.0), TEXT_2(), (w - bw - 16.0).min(560.0));
                     ui.add_space(24.0);
                     ui.horizontal(|ui| {
                         if kit::button_ex(ui, Kind::Primary, "Петь", Some(Icon::Play), Vec2::new(150.0, 52.0), bold(16.0), 14).clicked() {
@@ -1182,7 +1308,7 @@ impl App {
 
             // three steps
             let steps = [
-                ("01", "Найдите песню", "Введите название слева или выберите из популярного."),
+                ("01", "Найдите песню", "Введите название слева, выберите из популярного или добавьте свой файл."),
                 ("02", "Не пойте вступление", "Первые секунды программа слушает, как музыка звучит в микрофоне."),
                 ("03", "Пойте!", "Когда песня закончится, судья сам покажет оценку."),
             ];
@@ -1411,8 +1537,9 @@ impl App {
                             if kit::ghost(ui, "Скрыть видео", Some(Icon::EyeOff)).clicked() { self.video_hidden = true; }
                             if kit::ghost(ui, "Во весь экран", Some(Icon::Expand)).clicked() { self.set_fullscreen(ctx, true); }
                         }
-                        if kit::ghost(ui, "Открыть клип в браузере", Some(Icon::External)).clicked() {
-                            if let Some(s) = &self.song { open(search::watch_url(&s.id)); }
+                        let own = self.song.as_ref().and_then(|s| s.file.clone());
+                        if kit::ghost(ui, if own.is_some() { "Открыть в плеере" } else { "Открыть клип в браузере" }, Some(Icon::External)).clicked() {
+                            match (&own, &self.song) { (Some(f), _) => open(f), (None, Some(s)) => open(search::watch_url(&s.id)), _ => {} }
                             self.close_video = true;
                             self.video_hidden = true;
                         }
@@ -2367,6 +2494,17 @@ impl eframe::App for App {
                     match r { Ok(v) => self.results = v, Err(e) => self.search_err = Some(e) }
                 }
                 SearchMsg::Thumb(id, img) => { let t = ctx.load_texture(format!("th_{id}"), img, egui::TextureOptions::LINEAR); self.thumbs.insert(id, t); }
+                SearchMsg::Songs(ok, bad) => {
+                    self.songs_busy = self.songs_busy.saturating_sub(1);
+                    self.songs = songs::list(&songs_dir());
+                    let msg = match (ok.len(), bad.first()) {
+                        (0, Some(b)) => format!("Не добавлено: {b}"),
+                        (n, Some(b)) => format!("Добавлено песен: {n}. Не добавлено: {b}"),
+                        (1, None) => format!("Песня «{}» — в «Моих песнях»", songs::title(&ok[0])),
+                        (n, None) => format!("Добавлено песен: {n}"),
+                    };
+                    self.say(msg);
+                }
                 _ => {}
             }
         }
@@ -2383,6 +2521,20 @@ impl eframe::App for App {
             }
         }
         if self.close_video { self.close_video = false; self.video = None; self.video_rect = None; }
+
+        // «Мои песни»: the folder may change from Explorer; files dropped on the home screen are added
+        if self.songs_scan.elapsed() > Duration::from_secs(3) && self.songs_busy == 0 {
+            self.songs_scan = Instant::now();
+            #[cfg(not(windows))]
+            if std::env::var_os("KJ_DEMO").is_none() { self.songs = songs::list(&songs_dir()); }
+            #[cfg(windows)]
+            { self.songs = songs::list(&songs_dir()); }
+        }
+        if self.screen() == Screen::Home && !self.show_games && !self.show_settings && !self.show_roster {
+            let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
+            if !dropped.is_empty() { self.add_songs(ctx, dropped); }
+        }
+        if self.songs_busy > 0 { ctx.request_repaint_after(Duration::from_millis(200)); }
 
         self.games_window(ctx);
         self.roster_window(ctx);

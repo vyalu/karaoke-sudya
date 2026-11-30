@@ -102,6 +102,14 @@ fn cut_keyframes(src: &Path, dst: &Path, pieces: &[(f32, f32)]) -> Result<(), St
     r
 }
 
+/// An MKV the player can't open → MP4: the picture as it is, the sound as AAC
+/// (films often carry AC-3 or DTS, which the player doesn't play).
+pub fn to_mp4(src: &Path, dst: &Path) -> Result<(), String> {
+    run(&["-i".as_ref(), src.as_os_str(), "-map".as_ref(), "0:v:0?".as_ref(), "-map".as_ref(), "0:a:0".as_ref(),
+          "-c:v".as_ref(), "copy".as_ref(), "-c:a".as_ref(), "aac".as_ref(), "-b:a".as_ref(), "192k".as_ref(),
+          "-sn".as_ref(), "-movflags".as_ref(), "+faststart".as_ref(), dst.as_os_str()])
+}
+
 /// The finished dub: the clip's picture with `audio` (a WAV) as its only sound → mp4.
 pub fn dub_video(video: &Path, audio: &Path, dst: &Path) -> Result<(), String> {
     run(&["-i".as_ref(), video.as_os_str(), "-i".as_ref(), audio.as_os_str(),
@@ -172,5 +180,26 @@ mod tests {
         let (s, sr) = crate::audio::load_mono(&out, 60.0).unwrap();
         let secs = s.len() as f32 / sr as f32;
         assert!((secs - 5.0).abs() < 0.4, "{secs}"); // 2 + 2 + 1 s (key frames every second)
+    }
+
+    /// A film-like MKV (H.264 + AC-3) becomes a playable MP4 (H.264 + AAC).
+    #[test]
+    fn mkv_to_mp4() {
+        if std::env::var_os("KJ_FFMPEG").is_none() { eprintln!("KJ_FFMPEG not set — skipped"); return; }
+        let d = std::env::temp_dir().join("kj_ff_mkv");
+        let _ = std::fs::create_dir_all(&d);
+        let src = d.join("фильм.mkv");
+        let ok = std::process::Command::new("ffmpeg").args(["-loglevel", "error", "-y", "-f", "lavfi", "-i", "testsrc2=duration=4:size=320x180:rate=25",
+            "-f", "lavfi", "-i", "sine=frequency=300:duration=4", "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "ac3", "-shortest"])
+            .arg(&src).status().map(|s| s.success()).unwrap_or(false);
+        if !ok { eprintln!("no system ffmpeg — skipped"); return; }
+        let dst = d.join("фильм.mp4");
+        super::to_mp4(&src, &dst).unwrap();
+        let (s, sr) = crate::audio::load_mono(&dst, 60.0).unwrap();
+        let secs = s.len() as f32 / sr as f32;
+        assert!((secs - 4.0).abs() < 0.1, "{secs}");
+        let probe = std::process::Command::new("ffprobe").args(["-v", "error", "-show_entries", "stream=codec_name", "-of", "csv=p=0"]).arg(&dst).output().unwrap();
+        let codecs = String::from_utf8_lossy(&probe.stdout).to_string();
+        assert!(codecs.contains("h264") && codecs.contains("aac"), "{codecs}");
     }
 }
